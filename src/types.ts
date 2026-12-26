@@ -69,6 +69,7 @@ export type TilesetWarningCode =
   | "content-multiple"
   | "extension-unsupported"
   | "external-tileset-depth"
+  | "expansion-failed"
   | "point-count-estimated";
 
 /** What `loadTilesetSource` produces, on top of the neutral contract. */

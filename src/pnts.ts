@@ -54,8 +54,19 @@ function fail(code: string, message: string, path?: string): never {
   );
 }
 
-/** Split a `.pnts` into its four sections. Cheap: no point is touched. */
-export function readPntsHeader(bytes: Uint8Array, path?: string): PntsHeader {
+/** The lengths of the four sections, and the feature table's JSON. */
+function readFeatureTable(
+  bytes: Uint8Array,
+  path?: string,
+): {
+  readonly version: number;
+  readonly byteLength: number;
+  /** Feature binary, batch JSON and batch binary lengths, in file order. */
+  readonly rest: readonly [number, number, number];
+  /** Where the feature binary starts. */
+  readonly end: number;
+  readonly featureTable: PntsFeatureTable;
+} {
   if (bytes.byteLength < HEADER_BYTES) {
     fail(
       "invalid-format",
@@ -82,39 +93,66 @@ export function readPntsHeader(bytes: Uint8Array, path?: string): PntsHeader {
   const btJson = view.getUint32(20, true);
   const btBin = view.getUint32(24, true);
 
-  let at = HEADER_BYTES;
-  const decoder = new TextDecoder();
-  const readJson = (len: number): Record<string, unknown> => {
-    if (len === 0) return {};
-    if (at + len > bytes.byteLength) {
-      fail(
-        "invalid-format",
-        `A .pnts section runs past the end of the file: wanted ${len} bytes ` +
-          `at ${at}, have ${bytes.byteLength}.`,
-        path,
-      );
-    }
-    const text = decoder.decode(bytes.subarray(at, at + len));
-    at += len;
-    try {
-      return JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      return fail("invalid-format", `A .pnts JSON section did not parse.`, path);
-    }
-  };
-  const readBin = (len: number): Uint8Array => {
-    const end = Math.min(at + len, bytes.byteLength);
-    const out = bytes.subarray(at, end);
-    at += len;
-    return out;
-  };
+  const end = HEADER_BYTES + ftJson;
+  const featureTable = readJson(bytes, HEADER_BYTES, ftJson, path) as PntsFeatureTable;
+  return { version, byteLength, rest: [ftBin, btJson, btBin], end, featureTable };
+}
 
-  const featureTable = readJson(ftJson) as PntsFeatureTable;
-  const featureBinary = readBin(ftBin);
-  const batchTable = readJson(btJson);
-  const batchBinary = readBin(btBin);
+function readJson(
+  bytes: Uint8Array,
+  at: number,
+  length: number,
+  path?: string,
+): Record<string, unknown> {
+  if (length === 0) return {};
+  if (at + length > bytes.byteLength) {
+    fail(
+      "invalid-format",
+      `A .pnts section runs past the end of the file: wanted ${length} bytes ` +
+        `at ${at}, have ${bytes.byteLength}.`,
+      path,
+    );
+  }
+  try {
+    return JSON.parse(
+      new TextDecoder().decode(bytes.subarray(at, at + length)),
+    ) as Record<string, unknown>;
+  } catch {
+    return fail("invalid-format", `A .pnts JSON section did not parse.`, path);
+  }
+}
 
-  return { version, byteLength, featureTable, featureBinary, batchTable, batchBinary };
+/**
+ * The feature table of a `.pnts` from its first bytes alone.
+ *
+ * For a ranged read: the batch table comes AFTER the points, so asking for it
+ * out of a prefix fails on every tile that has one.
+ */
+export function readPntsFeatureTable(bytes: Uint8Array, path?: string): PntsFeatureTable {
+  return readFeatureTable(bytes, path).featureTable;
+}
+
+/** Whether a payload declares itself a `.pnts`. */
+export function isPnts(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 4 &&
+    new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === MAGIC
+  );
+}
+
+/** Split a `.pnts` into its four sections. Cheap: no point is touched. */
+export function readPntsHeader(bytes: Uint8Array, path?: string): PntsHeader {
+  const { version, byteLength, rest, end, featureTable } = readFeatureTable(bytes, path);
+  const [ftBin, btJson, btBin] = rest;
+  const batchAt = end + ftBin;
+  return {
+    version,
+    byteLength,
+    featureTable,
+    featureBinary: bytes.subarray(end, batchAt),
+    batchTable: readJson(bytes, batchAt, btJson, path),
+    batchBinary: bytes.subarray(batchAt + btJson, batchAt + btJson + btBin),
+  };
 }
 
 export interface DecodePntsOptions {
@@ -147,7 +185,7 @@ export function decodePnts(
     options.path,
   );
   const n = ft.POINTS_LENGTH ?? 0;
-  if (!(n >= 0)) {
+  if (!Number.isSafeInteger(n) || n < 0) {
     fail("invalid-format", `.pnts declares POINTS_LENGTH ${n}.`, options.path);
   }
 
@@ -176,6 +214,20 @@ export function decodePnts(
   const rtcX = rtc?.[0] ?? 0;
   const rtcY = rtc?.[1] ?? 0;
   const rtcZ = rtc?.[2] ?? 0;
+
+  // Before anything is allocated: POINTS_LENGTH is a number somebody wrote, and
+  // a truncated file or a wrong one must be an error rather than gigabytes.
+  if (ft.POSITION !== undefined) {
+    requireRange(bin, ft.POSITION.byteOffset, 12 * n, "POSITION", options.path);
+  } else if (ft.POSITION_QUANTIZED !== undefined) {
+    requireRange(bin, ft.POSITION_QUANTIZED.byteOffset, 6 * n, "POSITION_QUANTIZED", options.path);
+  } else {
+    fail(
+      "invalid-format",
+      `.pnts declares neither POSITION nor POSITION_QUANTIZED.`,
+      options.path,
+    );
+  }
 
   const positions = new Float32Array(3 * n);
   let minX = Infinity;
@@ -208,7 +260,6 @@ export function decodePnts(
 
   if (ft.POSITION !== undefined) {
     const off = ft.POSITION.byteOffset;
-    requireRange(bin, off, 12 * n, "POSITION", options.path);
     // A float32 view needs 4-byte alignment, which a section offset does not
     // guarantee; read through a DataView rather than assume it.
     const dv = new DataView(bin.buffer, bin.byteOffset + off, 12 * n);
@@ -222,7 +273,6 @@ export function decodePnts(
     }
   } else if (ft.POSITION_QUANTIZED !== undefined) {
     const off = ft.POSITION_QUANTIZED.byteOffset;
-    requireRange(bin, off, 6 * n, "POSITION_QUANTIZED", options.path);
     const qo = ft.QUANTIZED_VOLUME_OFFSET;
     const qs = ft.QUANTIZED_VOLUME_SCALE;
     if (qo === undefined || qs === undefined) {
@@ -246,12 +296,6 @@ export function decodePnts(
         qo[2]! + dv.getUint16(6 * i + 4, true) * sz,
       );
     }
-  } else {
-    fail(
-      "invalid-format",
-      `.pnts declares neither POSITION nor POSITION_QUANTIZED.`,
-      options.path,
-    );
   }
 
   const colors =
@@ -280,7 +324,7 @@ function requireRange(
   what: string,
   path?: string,
 ): void {
-  if (offset < 0 || offset + length > bin.byteLength) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset + length > bin.byteLength) {
     fail(
       "invalid-format",
       `.pnts ${what} wants bytes ${offset}..${offset + length} of a ` +

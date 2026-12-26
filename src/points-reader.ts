@@ -22,9 +22,10 @@ import type {
   ReadPointsOptions,
 } from "@voxelkloud/core";
 import { decodeGltfPoints, externalBufferUris, readGltf } from "./gltf.js";
-import { decodePnts } from "./pnts.js";
+import { decodePnts, isPnts } from "./pnts.js";
 import type { TileTable } from "./hierarchy.js";
 import type { TilesetSource } from "./types.js";
+import { resolveUri } from "./uri.js";
 
 const NO_ATTRIBUTES: readonly DecodedAttribute[] = [];
 const NO_ATTRIBUTES_BY_NAME: ReadonlyMap<string, DecodedAttribute> = new Map();
@@ -163,9 +164,9 @@ export function openTilesetPoints(
       }
 
       const bytes = await fetchTile(tile.contentUri, readOptions.signal);
-      // Dispatch on the EXTENSION, not on the bytes, and then stop caring: the
-      // two decoders address their points completely differently and produce
-      // the same arrays.
+      // Dispatch on the BYTES: a URI may have no extension at all, and `.pnts`
+      // announces itself in its first four. The two decoders address their
+      // points completely differently and produce the same arrays.
       const decodeOptions = {
         transform: tile.transform,
         origin,
@@ -173,7 +174,7 @@ export function openTilesetPoints(
         path: node.name,
       };
       let decoded;
-      if (tile.contentKind === "pnts") {
+      if (isPnts(bytes)) {
         decoded = decodePnts(bytes, decodeOptions);
       } else {
         // A `.glb` carries its buffer; a plain `.gltf` keeps it in a sibling
@@ -187,7 +188,7 @@ export function openTilesetPoints(
           await Promise.all(
             external.map(async ({ index, uri }) => {
               buffers[index] = await fetchTile(
-                new URL(uri, tile.contentUri!).toString(),
+                resolveUri(tile.contentUri!, uri),
                 readOptions.signal,
               );
             }),

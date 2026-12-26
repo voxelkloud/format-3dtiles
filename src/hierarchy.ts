@@ -14,13 +14,38 @@
 
 import { VoxelkloudError, isVoxelkloudError } from "@voxelkloud/core";
 import type { PointCloudNode, PointCloudTreeBase } from "@voxelkloud/core";
-import { generateSubtreeTiles, subtreeUrl } from "./implicit.js";
+import { contentUrl, generateSubtreeTiles, subtreeUrl } from "./implicit.js";
 import type { ImplicitContext, ImplicitCoord } from "./implicit.js";
 import { readSubtree } from "./subtree.js";
 import type { SubdivisionScheme } from "./subtree.js";
-import { parseTileset } from "./tileset.js";
+import { classifyContent, parseTileset } from "./tileset.js";
 import type { Tile, TilesetWarning } from "./tileset.js";
 import type { TilesetJson } from "./types.js";
+
+/** How many documents `expandAll` asks for at once. */
+const EXPAND_CONCURRENCY = 8;
+
+function isAbort(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "AbortError" || error.name === "TimeoutError")
+  );
+}
+
+/** `p`, or this caller's abort if that comes first. */
+function raceAbort<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return p;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    };
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(resolve, reject).finally(() => {
+      signal.removeEventListener("abort", onAbort);
+    });
+  });
+}
 
 /**
  * The tiles of one cloud, shared between the tree and the reader.
@@ -358,28 +383,58 @@ class Tree implements TilesetTree {
     const failure = this.failed.get(index);
     if (failure !== undefined) throw failure;
 
-    const existing = this.inFlight.get(index);
-    if (existing !== undefined) {
-      await existing;
-      return this.nodes[index] ?? node;
+    if (this.disposed) {
+      throw new DOMException("The tileset tree was disposed.", "AbortError");
     }
+    options.signal?.throwIfAborted();
 
-    const run = this.fetchExternal(index, options.signal);
-    this.inFlight.set(index, run);
-    try {
-      await run;
-    } finally {
-      this.inFlight.delete(index);
+    let run = this.inFlight.get(index);
+    if (run === undefined) {
+      // The request belongs to the TREE, not to whoever asked first: one caller
+      // giving up must not take the document away from another. It is one small
+      // file, and it is still wanted the next time the camera comes back.
+      run = this.fetchExternal(index).finally(() => {
+        this.inFlight.delete(index);
+      });
+      // Every caller may have left by the time it fails.
+      run.catch(() => {});
+      this.inFlight.set(index, run);
     }
+    await raceAbort(run, options.signal);
     return this.nodes[index] ?? node;
   }
 
-  private async fetchExternal(index: number, signal?: AbortSignal): Promise<void> {
+  /** Settle a node whose document could not be read. */
+  private settleFailure(index: number, what: string, error: unknown): never {
+    // An abort says nothing about the resource. Leave the node askable.
+    if (isAbort(error)) throw error;
+    const node = this.nodes[index]!;
+    const err = isVoxelkloudError(error)
+      ? error
+      : new VoxelkloudError(
+          "hierarchy-error",
+          `Could not load ${what}: ${String(error)}`,
+          { path: node.name, cause: error },
+        );
+    // TERMINAL for this node, never a per-frame retry: `requestExpand` is
+    // called from the render loop, and a transient failure that retried every
+    // frame is the request storm the reference is known for.
+    this.failed.set(index, err);
+    node.childMask = node.children.length;
+    this.warnings.push({
+      code: "expansion-failed",
+      message: `${err.message} Everything below tile ${node.name} is missing.`,
+      path: node.name,
+    });
+    throw err;
+  }
+
+  private async fetchExternal(index: number): Promise<void> {
     const tile = this.tiles[index];
     const node = this.nodes[index];
     if (tile === undefined || node === undefined) return;
     if (tile.implicitTiling !== undefined) {
-      await this.fetchSubtree(index, tile, node, signal);
+      await this.fetchSubtree(index, tile, node);
       return;
     }
 
@@ -405,8 +460,7 @@ class Tree implements TilesetTree {
     }
 
     try {
-      const merged = signal ?? this.controller.signal;
-      const json = await this.options.loadDocument(uri, merged);
+      const json = await this.options.loadDocument(uri, this.controller.signal);
       if (this.disposed) return;
       const parsed = parseTileset(json, {
         baseUrl: uri,
@@ -422,19 +476,7 @@ class Tree implements TilesetTree {
       this.addTiles(parsed.tiles, node);
       node.childMask = node.children.length;
     } catch (error) {
-      const err = isVoxelkloudError(error)
-        ? error
-        : new VoxelkloudError(
-            "hierarchy-error",
-            `Could not load the external tileset ${uri}: ${String(error)}`,
-            { path: tile.name, cause: error },
-          );
-      // TERMINAL for this node, never a per-frame retry: `requestExpand` is
-      // called from the render loop, and a transient failure that retried every
-      // frame is the request storm the reference is known for.
-      this.failed.set(index, err);
-      node.childMask = node.children.length;
-      throw err;
+      this.settleFailure(index, `the external tileset ${uri}`, error);
     }
   }
 
@@ -450,7 +492,6 @@ class Tree implements TilesetTree {
     index: number,
     tile: Tile,
     node: TileNode,
-    signal?: AbortSignal,
   ): Promise<void> {
     const declared = tile.implicitTiling!;
     const scheme: SubdivisionScheme =
@@ -505,13 +546,30 @@ class Tree implements TilesetTree {
     }
 
     try {
-      const bytes = await load(url, signal ?? this.controller.signal);
+      const bytes = await load(url, this.controller.signal);
       if (this.disposed) return;
       const subtree = readSubtree(bytes, {
         scheme: context.scheme,
         subtreeLevels: context.subtreeLevels,
         path: url,
       });
+      // The tile that fetched the file is the file's own level 0, and the only
+      // place its content is declared is this bit.
+      if (subtree.isContentAvailable(0, 0)) {
+        const contentUri = contentUrl(context, coord);
+        if (contentUri !== undefined) {
+          const filled: Tile = {
+            ...tile,
+            contentUri,
+            contentKind: classifyContent(contentUri),
+          };
+          this.tiles[index] = filled;
+          this.table.tiles[index] = filled;
+          const nominal = this.options.nominalPointCount ?? 65_536;
+          node.numPoints = nominal;
+          this.counts[index] = nominal;
+        }
+      }
       const generated = generateSubtreeTiles(subtree, {
         context,
         rootCoord: coord,
@@ -522,16 +580,7 @@ class Tree implements TilesetTree {
       this.addTiles(generated, node);
       node.childMask = node.children.length;
     } catch (error) {
-      const err = isVoxelkloudError(error)
-        ? error
-        : new VoxelkloudError(
-            "hierarchy-error",
-            `Could not load the subtree ${url}: ${String(error)}`,
-            { path: tile.name, cause: error },
-          );
-      this.failed.set(index, err);
-      node.childMask = node.children.length;
-      throw err;
+      this.settleFailure(index, `the subtree ${url}`, error);
     }
   }
 
@@ -552,12 +601,21 @@ class Tree implements TilesetTree {
     for (;;) {
       const pending = this.nodes.filter((n) => n !== undefined && n.childMask === undefined);
       if (pending.length === 0) return;
-      const results = await Promise.allSettled(
-        pending.map((n) => this.expand(n, options)),
-      );
+      let settled = 0;
+      for (let i = 0; i < pending.length; i += EXPAND_CONCURRENCY) {
+        const results = await Promise.allSettled(
+          pending
+            .slice(i, i + EXPAND_CONCURRENCY)
+            .map((n) => this.expand(n, options)),
+        );
+        // Not a failure of any tile: the caller, or `dispose`, called it off.
+        options.signal?.throwIfAborted();
+        if (this.disposed) return;
+        settled += results.filter((r) => r.status === "fulfilled").length;
+      }
       // A failure is recorded and the node settled, so the loop terminates
       // whether or not every document was reachable.
-      if (results.every((r) => r.status === "rejected")) return;
+      if (settled === 0) return;
     }
   }
 

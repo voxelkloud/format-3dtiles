@@ -16,6 +16,7 @@ import {
 } from "./bounds.js";
 import type { BoundingVolumeJson, Mat4, VolumeBounds } from "./bounds.js";
 import type { ImplicitContext, ImplicitCoord } from "./implicit.js";
+import { resolveUri } from "./uri.js";
 import type {
   ImplicitTilingJson,
   RefineMode,
@@ -158,14 +159,6 @@ export function classifyContent(uri: string): ContentKind {
   // only the bytes can settle. Both are decided by sniffing the payload.
   if (ext === "") return "gltf";
   return "unsupported";
-}
-
-function resolveUri(base: string, uri: string): string {
-  try {
-    return new URL(uri, base).toString();
-  } catch {
-    return uri;
-  }
 }
 
 function pickContent(
@@ -341,8 +334,9 @@ export function parseTileset(
 
     const refine = parseRefine(t.refine) ?? frame.parentRefine;
     const content = pickContent(t, warnings, frame.name);
+    const implicitTiling = t.implicitTiling ?? extensionImplicitTiling(t);
     // An implicit tile's content URI is a template, not a location.
-    const templated = t.implicitTiling !== undefined && content.uri !== undefined;
+    const templated = implicitTiling !== undefined && content.uri !== undefined;
 
     const tile: Tile = {
       index,
@@ -364,7 +358,7 @@ export function parseTileset(
       contentKind: templated ? "unsupported" : content.kind,
       contentTemplate: templated ? content.uri : undefined,
       documentUrl: base,
-      implicitTiling: t.implicitTiling,
+      implicitTiling,
       parentIndex: frame.parentIndex,
       childIndices: [],
     };
@@ -393,6 +387,7 @@ export function parseTileset(
   }
 
   for (const ext of json.extensionsRequired ?? []) {
+    if (SUPPORTED_EXTENSIONS.has(ext)) continue;
     warn(
       warnings,
       "extension-unsupported",
@@ -402,6 +397,20 @@ export function parseTileset(
   }
 
   return { tiles, warnings, version, georeferenced };
+}
+
+/** What 1.1 made core and this driver reads under either spelling. */
+const SUPPORTED_EXTENSIONS: ReadonlySet<string> = new Set([
+  "3DTILES_implicit_tiling",
+  "3DTILES_content_gltf",
+]);
+
+/** A 1.0 tileset declares the same rule as a tile extension. */
+function extensionImplicitTiling(t: TileJson): ImplicitTilingJson | undefined {
+  const ext = t.extensions?.["3DTILES_implicit_tiling"];
+  return ext !== null && typeof ext === "object"
+    ? (ext as ImplicitTilingJson)
+    : undefined;
 }
 
 function parseRefine(value: string | undefined): RefineMode | undefined {

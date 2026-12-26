@@ -1,8 +1,8 @@
 import type { FormatProbe, PointCloudFormat } from "@voxelkloud/core";
 import { createTilesetTree } from "./hierarchy.js";
-import { loadTilesetSource, resolveTilesetUrls } from "./load.js";
+import { loadTilesetSource, resolveTilesetUrls, tileLoaders } from "./load.js";
 import { openTilesetPoints } from "./points-reader.js";
-import type { TilesetJson, TilesetSource } from "./types.js";
+import type { TilesetSource } from "./types.js";
 
 /**
  * The 3D Tiles driver, as the registry entry.
@@ -52,22 +52,7 @@ export const tilesetFormat: PointCloudFormat<TilesetSource> = {
   openTree: async (source, options) => {
     const warnings = [...source.warnings] as never[];
     return createTilesetTree(source.tiles, {
-      loadDocument: async (url, signal) => {
-        const res = await source.transport.fetch(url, {
-          ...source.transport.requestInit,
-          ...(signal !== undefined ? { signal } : {}),
-        });
-        if (!res.ok) throw new Error(`GET ${url} failed: HTTP ${res.status}.`);
-        return (await res.json()) as TilesetJson;
-      },
-      loadSubtree: async (url, signal) => {
-        const res = await source.transport.fetch(url, {
-          ...source.transport.requestInit,
-          ...(signal !== undefined ? { signal } : {}),
-        });
-        if (!res.ok) throw new Error(`GET ${url} failed: HTTP ${res.status}.`);
-        return new Uint8Array(await res.arrayBuffer());
-      },
+      ...tileLoaders(source.transport),
       warnings,
     });
   },

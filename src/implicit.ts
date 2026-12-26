@@ -17,10 +17,12 @@
 import { VoxelkloudError } from "@voxelkloud/core";
 import { boundingVolumeToBounds } from "./bounds.js";
 import type { BoundingVolumeJson, Mat4 } from "./bounds.js";
-import { fillTemplate, mortonOf } from "./subtree.js";
+import { fillTemplate } from "./subtree.js";
 import type { SubdivisionScheme, Subtree } from "./subtree.js";
-import type { RefineMode } from "./types.js";
+import { classifyContent } from "./tileset.js";
 import type { Tile } from "./tileset.js";
+import type { RefineMode } from "./types.js";
+import { resolveUri } from "./uri.js";
 
 /** Where a tile sits in the implicit grid. Global, not subtree-relative. */
 export interface ImplicitCoord {
@@ -136,21 +138,13 @@ export function volumeAt(
   return volume;
 }
 
-function resolve(base: string, uri: string): string {
-  try {
-    return new URL(uri, base).toString();
-  } catch {
-    return uri;
-  }
-}
-
 /** Where the subtree file for a coordinate lives, or `undefined` if untemplated. */
 export function subtreeUrl(
   context: ImplicitContext,
   coord: ImplicitCoord,
 ): string | undefined {
   if (context.subtreeTemplate === undefined) return undefined;
-  return resolve(
+  return resolveUri(
     context.baseUrl,
     fillTemplate(
       context.subtreeTemplate,
@@ -162,12 +156,13 @@ export function subtreeUrl(
   );
 }
 
-function contentUrl(
+/** Where a coordinate's content lives, or `undefined` if untemplated. */
+export function contentUrl(
   context: ImplicitContext,
   coord: ImplicitCoord,
 ): string | undefined {
   if (context.contentTemplate === undefined) return undefined;
-  return resolve(
+  return resolveUri(
     context.baseUrl,
     fillTemplate(
       context.contentTemplate,
@@ -177,16 +172,6 @@ function contentUrl(
       context.scheme === "OCTREE" ? coord.z : undefined,
     ),
   );
-}
-
-function classify(uri: string | undefined): Tile["contentKind"] {
-  if (uri === undefined) return "unsupported";
-  const path = uri.split(/[?#]/)[0] ?? "";
-  const dot = path.lastIndexOf(".");
-  const ext = dot < 0 ? "" : path.slice(dot).toLowerCase();
-  if (ext === ".pnts") return "pnts";
-  if (ext === ".json") return "tileset";
-  return "gltf";
 }
 
 export interface GenerateOptions {
@@ -202,8 +187,9 @@ export interface GenerateOptions {
 /**
  * Turn one `.subtree` into tiles.
  *
- * Level 0 of a subtree IS the tile that fetched it, so generation starts at
- * level 1 and stops at `subtreeLevels - 1`. Below that, every AVAILABLE child
+ * Level 0 of a subtree IS the tile that fetched it — its content is the
+ * caller's to fill in, from the same file's first content bit — so generation
+ * starts at level 1 and stops at `subtreeLevels - 1`. Below that, every AVAILABLE child
  * subtree becomes a placeholder tile carrying the rule again — it expands by
  * fetching its own `.subtree`, which is the same page-and-pointer shape Potree,
  * COPC and EPT all have, spelled a fourth way.
@@ -217,11 +203,6 @@ export function generateSubtreeTiles(
 ): Tile[] {
   const { context, rootCoord, parentIndex, startIndex } = options;
   const tiles: Tile[] = [];
-  /** Global coordinate -> index, so a child can find its parent. */
-  const byCoord = new Map<string, number>();
-  const key = (c: ImplicitCoord) => `${c.level}/${c.x}/${c.y}/${c.z}`;
-  byCoord.set(key(rootCoord), parentIndex);
-
   const errorAt = (level: number) => context.rootGeometricError / 2 ** level;
   const maxLevelInSubtree = Math.min(
     subtree.subtreeLevels - 1,
@@ -229,25 +210,17 @@ export function generateSubtreeTiles(
     context.availableLevels - 1 - rootCoord.level,
   );
 
+  /** Append a tile and return its index, or `undefined` if it has no volume. */
   const push = (
     coord: ImplicitCoord,
-    levelInSubtree: number,
+    parent: number,
     hasContent: boolean,
     implicitAgain: boolean,
-  ): void => {
+  ): number | undefined => {
     const index = startIndex + tiles.length;
-    const parentCoord: ImplicitCoord = {
-      level: coord.level - 1,
-      x: coord.x >> 1,
-      y: coord.y >> 1,
-      z: context.scheme === "OCTREE" ? coord.z >> 1 : 0,
-    };
-    const parent = byCoord.get(key(parentCoord));
-    if (parent === undefined) return; // its parent's bit was 0; so is it.
-
     const volume = volumeAt(context, coord);
     const bounds = boundingVolumeToBounds(volume, context.transform);
-    if (bounds === undefined) return;
+    if (bounds === undefined) return undefined;
 
     const own = errorAt(coord.level);
     const uri = hasContent ? contentUrl(context, coord) : undefined;
@@ -275,7 +248,7 @@ export function generateSubtreeTiles(
       transform: context.transform,
       volumeJson: volume,
       contentUri: uri,
-      contentKind: uri === undefined ? "unsupported" : classify(uri),
+      contentKind: uri === undefined ? "unsupported" : classifyContent(uri),
       contentTemplate: undefined,
       documentUrl: context.baseUrl,
       // A placeholder for a deeper subtree carries the rule forward; a leaf of
@@ -292,33 +265,43 @@ export function generateSubtreeTiles(
       parentIndex: parent,
       childIndices: [],
     });
-    byCoord.set(key(coord), index);
-    void levelInSubtree;
+    return index;
   };
 
+  // Down from the root through the tiles that EXIST, rather than over every
+  // cell of every level: a seven-level octree subtree has two million of those
+  // and typically a few thousand tiles.
+  const octree = context.scheme === "OCTREE";
+  const branching = octree ? 8 : 4;
+  interface Cell {
+    readonly index: number;
+    /** Morton code within its own level of this subtree. */
+    readonly morton: number;
+    readonly coord: ImplicitCoord;
+  }
+  const childOf = (cell: Cell, bits: number) => ({
+    morton: cell.morton * branching + bits,
+    coord: {
+      level: cell.coord.level + 1,
+      x: cell.coord.x * 2 + (bits & 1),
+      y: cell.coord.y * 2 + ((bits >> 1) & 1),
+      z: octree ? cell.coord.z * 2 + ((bits >> 2) & 1) : 0,
+    },
+  });
+
+  let level: Cell[] = [{ index: parentIndex, morton: 0, coord: rootCoord }];
   for (let levelInSubtree = 1; levelInSubtree <= maxLevelInSubtree; levelInSubtree++) {
-    const span = 2 ** levelInSubtree;
-    const zSpan = context.scheme === "OCTREE" ? span : 1;
-    for (let lz = 0; lz < zSpan; lz++) {
-      for (let ly = 0; ly < span; ly++) {
-        for (let lx = 0; lx < span; lx++) {
-          const morton = mortonOf(context.scheme, lx, ly, lz);
-          if (!subtree.isTileAvailable(levelInSubtree, morton)) continue;
-          const coord: ImplicitCoord = {
-            level: rootCoord.level + levelInSubtree,
-            x: rootCoord.x * span + lx,
-            y: rootCoord.y * span + ly,
-            z: context.scheme === "OCTREE" ? rootCoord.z * span + lz : 0,
-          };
-          push(
-            coord,
-            levelInSubtree,
-            subtree.isContentAvailable(levelInSubtree, morton),
-            false,
-          );
-        }
+    const next: Cell[] = [];
+    for (const cell of level) {
+      for (let bits = 0; bits < branching; bits++) {
+        const { morton, coord } = childOf(cell, bits);
+        if (!subtree.isTileAvailable(levelInSubtree, morton)) continue;
+        const hasContent = subtree.isContentAvailable(levelInSubtree, morton);
+        const index = push(coord, cell.index, hasContent, false);
+        if (index !== undefined) next.push({ index, morton, coord });
       }
     }
+    level = next;
   }
 
   // The bottom edge: one placeholder per available child subtree, each of which
@@ -327,20 +310,11 @@ export function generateSubtreeTiles(
     subtree.subtreeLevels - 1 <= maxLevelInSubtree &&
     rootCoord.level + subtree.subtreeLevels < context.availableLevels
   ) {
-    const span = 2 ** subtree.subtreeLevels;
-    const zSpan = context.scheme === "OCTREE" ? span : 1;
-    for (let lz = 0; lz < zSpan; lz++) {
-      for (let ly = 0; ly < span; ly++) {
-        for (let lx = 0; lx < span; lx++) {
-          const morton = mortonOf(context.scheme, lx, ly, lz);
-          if (!subtree.isChildSubtreeAvailable(morton)) continue;
-          const coord: ImplicitCoord = {
-            level: rootCoord.level + subtree.subtreeLevels,
-            x: rootCoord.x * span + lx,
-            y: rootCoord.y * span + ly,
-            z: context.scheme === "OCTREE" ? rootCoord.z * span + lz : 0,
-          };
-          push(coord, subtree.subtreeLevels, false, true);
+    for (const cell of level) {
+      for (let bits = 0; bits < branching; bits++) {
+        const { morton, coord } = childOf(cell, bits);
+        if (subtree.isChildSubtreeAvailable(morton)) {
+          push(coord, cell.index, false, true);
         }
       }
     }

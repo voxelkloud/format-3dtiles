@@ -321,11 +321,18 @@ function accessorReader(
     fail("invalid-format", `Accessor ${index} has type ${String(accessor.type)}.`, path);
   }
   const count = accessor.count ?? 0;
+  if (!Number.isSafeInteger(count) || count < 0) {
+    fail("invalid-format", `Accessor ${index} declares count ${String(count)}.`, path);
+  }
 
   const viewIndex = accessor.bufferView;
   if (viewIndex === undefined) {
     // A bufferView-less accessor is all zeroes by the spec. Legal, and useless
-    // as a position, so it is only tolerable for colour.
+    // as a position, so it is only tolerable for colour — and its count is
+    // backed by no bytes, so believing it would size the output from a claim.
+    if (!forColor) {
+      fail("invalid-format", `Accessor ${index} has no bufferView to read.`, path);
+    }
     return { count, components, read: () => 0 };
   }
   const view = json.bufferViews?.[viewIndex];
@@ -354,7 +361,7 @@ function accessorReader(
     : elementSize;
   const base = (view.byteOffset ?? 0) + (accessor.byteOffset ?? 0);
   const needed = count === 0 ? 0 : base + stride * (count - 1) + elementSize;
-  if (needed > binary.byteLength) {
+  if (!Number.isSafeInteger(base) || base < 0 || needed > binary.byteLength) {
     fail(
       "invalid-format",
       `Accessor ${index} needs ${needed} bytes of a ${binary.byteLength}-byte ` +
@@ -493,6 +500,13 @@ export function decodeGltfPoints(
       options.withColor === false || colorIndex === undefined
         ? undefined
         : accessorReader(json, colorIndex, resolved, options.path, true);
+    if (color !== undefined && color.count < position.count) {
+      fail(
+        "invalid-format",
+        `COLOR_0 has ${color.count} elements for ${position.count} positions.`,
+        options.path,
+      );
+    }
     return { position, color, matrix };
   });
 
@@ -570,4 +584,32 @@ export function decodeGltfPoints(
   };
 }
 
+/**
+ * Whether a document's points carry colour, and with how many components.
+ *
+ * From the JSON alone, so a ranged read of a `.glb`'s first chunk answers it.
+ */
+export function gltfColorComponents(json: GltfJson): 0 | 3 | 4 {
+  let found: 0 | 3 | 4 = 0;
+  for (const mesh of json.meshes ?? []) {
+    for (const primitive of mesh.primitives ?? []) {
+      if ((primitive.mode ?? 4) !== MODE_POINTS) continue;
+      const index = primitive.attributes?.["COLOR_0"];
+      if (index === undefined) continue;
+      if (json.accessors?.[index]?.type === "VEC4") return 4;
+      found = 3;
+    }
+  }
+  return found;
+}
 
+/**
+ * How many leading bytes of a `.glb` hold its whole JSON chunk, or `undefined`
+ * when the payload is not a GLB.
+ */
+export function glbJsonEnd(bytes: Uint8Array): number | undefined {
+  if (bytes.byteLength < 20) return undefined;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (dv.getUint32(0, true) !== GLB_MAGIC) return undefined;
+  return 20 + dv.getUint32(12, true);
+}
