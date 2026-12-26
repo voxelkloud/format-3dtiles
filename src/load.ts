@@ -9,7 +9,7 @@
 // same: pay for one small read rather than declare something that might be a
 // lie.
 
-import { VoxelkloudError } from "@voxelkloud/core";
+import { VoxelkloudError, createTransport } from "@voxelkloud/core";
 import type {
   BoundingBox,
   LoadSourceOptions,
@@ -298,10 +298,7 @@ export async function loadTilesetSource(
   options: LoadSourceOptions = {},
 ): Promise<TilesetSource> {
   const { base, manifest } = resolveTilesetUrls(String(input));
-  const transport: PointCloudTransport = {
-    fetch: options.fetch ?? ((url, init) => globalThis.fetch(url, init)),
-    requestInit: options.requestInit,
-  };
+  const transport: PointCloudTransport = createTransport(options);
 
   const json =
     options.probe?.url === manifest && options.probe.json !== undefined
