@@ -165,9 +165,6 @@ export interface DecodePntsOptions {
   readonly path?: string;
 }
 
-/** @deprecated Use {@link DecodedTileContent}, which glTF content shares. */
-export type DecodedPnts = DecodedTileContent;
-
 /**
  * Decode one `.pnts` into the neutral point arrays.
  *
@@ -179,7 +176,7 @@ export type DecodedPnts = DecodedTileContent;
 export function decodePnts(
   bytes: Uint8Array,
   options: DecodePntsOptions,
-): DecodedPnts {
+): DecodedTileContent {
   const { featureTable: ft, featureBinary: bin } = readPntsHeader(
     bytes,
     options.path,

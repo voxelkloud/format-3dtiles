@@ -43,7 +43,7 @@ export {
 } from "./gltf.js";
 export type { DecodeGltfOptions, Glb, GltfJson } from "./gltf.js";
 export type { DecodedTileContent } from "./content.js";
-export type { DecodedPnts, DecodePntsOptions, PntsFeatureTable } from "./pnts.js";
+export type { DecodePntsOptions, PntsFeatureTable } from "./pnts.js";
 export {
   boundingVolumeToBounds,
   cartographicToEcef,
