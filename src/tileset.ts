@@ -66,7 +66,8 @@ export interface Tile {
    * Pre-read point pitch, world units. A tiler sets `geometricError` to roughly
    * the point spacing, so the tile's own error is the best guess available
    * before its content is decoded; a leaf declares 0 and inherits half its
-   * parent's. Replaced by the MEASURED pitch once the content lands.
+   * parent's. Never more than the tile's own size allows, see
+   * {@link guessPitch}. Replaced by the MEASURED pitch once the content lands.
    */
   readonly pitch: number;
   readonly refine: RefineMode;
@@ -199,6 +200,24 @@ function pickContent(
     );
   }
   return first;
+}
+
+/**
+ * A tile's point pitch before anything was read, bounded by the tile's size.
+ *
+ * `geometricError` is only roughly the spacing where there ARE points. A root
+ * with no content routinely declares hundreds of metres over a fifteen-metre
+ * scene, and nothing ever measures it because there is nothing to decode. The
+ * renderer places its near plane from the pitch, so that number put the whole
+ * cloud in front of the near plane and the view stayed empty for good.
+ *
+ * A thirty-second of the radius is a tile holding a few thousand points on a
+ * surface, which is coarser than any tiler writes.
+ */
+export function guessPitch(error: number, radius: number): number {
+  const cap = radius > 0 && Number.isFinite(radius) ? radius / 32 : Infinity;
+  const guess = Math.min(error > 0 ? error : Infinity, cap);
+  return Number.isFinite(guess) ? guess : 1;
 }
 
 /**
@@ -348,7 +367,7 @@ export function parseTileset(
       refinementError: frame.parentError,
       // A leaf declares 0 and would draw points of zero size; half the parent's
       // is what the next level down would have carried.
-      pitch: own > 0 ? own : Number.isFinite(frame.parentError) ? frame.parentError / 2 : 1,
+      pitch: guessPitch(own > 0 ? own : frame.parentError / 2, bounds.radius),
       refine,
       transform,
       contentUri:

@@ -19,7 +19,7 @@ import { boundingVolumeToBounds } from "./bounds.js";
 import type { BoundingVolumeJson, Mat4 } from "./bounds.js";
 import { fillTemplate } from "./subtree.js";
 import type { SubdivisionScheme, Subtree } from "./subtree.js";
-import { classifyContent } from "./tileset.js";
+import { classifyContent, guessPitch } from "./tileset.js";
 import type { Tile } from "./tileset.js";
 import type { RefineMode } from "./types.js";
 import { resolveUri } from "./uri.js";
@@ -243,7 +243,7 @@ export function generateSubtreeTiles(
         coord.level === rootCoord.level
           ? options.parentGeometricError
           : errorAt(coord.level - 1),
-      pitch: own > 0 ? own : errorAt(coord.level - 1) / 2,
+      pitch: guessPitch(own > 0 ? own : errorAt(coord.level - 1) / 2, bounds.radius),
       refine: context.refine,
       transform: context.transform,
       volumeJson: volume,
